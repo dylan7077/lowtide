@@ -22,7 +22,7 @@ if [ -n "$1" ]; then
     cp "$1" "$DIR/lowtide.new"
 else
     echo "downloading $URL"
-    curl -fL "$URL" -o "$DIR/lowtide.new"
+    curl -fsSL "$URL" -o "$DIR/lowtide.new"
 fi
 chmod 755 "$DIR/lowtide.new"
 "$DIR/lowtide.new" --version >/dev/null || { echo "binary does not run on this printer"; rm -f "$DIR/lowtide.new"; exit 1; }
