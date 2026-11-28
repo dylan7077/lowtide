@@ -1,0 +1,120 @@
+"""Generate src/assets.h for lowtide: Spleen bitmap fonts (BSD-2) and pixelarticons (MIT) as C arrays."""
+import re
+import sys
+
+import os
+HERE = os.path.dirname(os.path.abspath(__file__))
+FONTS = os.path.join(HERE, "assets-src", "fonts")
+ICONS = os.path.join(HERE, "assets-src", "icons")
+OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "..", "src", "assets.h")
+
+
+def bdf(path, chars):
+    glyphs, w, h = {}, None, None
+    lines = open(path, encoding="latin-1").read().splitlines()
+    i = 0
+    while i < len(lines):
+        ln = lines[i]
+        if ln.startswith("FONTBOUNDINGBOX"):
+            _, w, h, _, _ = ln.split()
+            w, h = int(w), int(h)
+        if ln.startswith("ENCODING"):
+            enc = int(ln.split()[1])
+            j = i
+            while not lines[j].startswith("BITMAP"):
+                if lines[j].startswith("BBX"):
+                    bw, bh = map(int, lines[j].split()[1:3])
+                    assert (bw, bh) == (w, h), f"glyph {enc} not full-cell"
+                j += 1
+            rows = [int(x, 16) for x in lines[j + 1:j + 1 + h]]
+            if enc in chars:
+                glyphs[enc] = rows
+            i = j + h
+        i += 1
+    return w, h, glyphs
+
+
+def font_c(name, path, chars):
+    w, h, g = bdf(path, chars)
+    bits = 8 if w <= 8 else 16 if w <= 16 else 32
+    ctype = {8: "uint8_t", 16: "uint16_t", 32: "uint32_t"}[bits]
+    pad = ((w + 7) // 8) * 8  # BDF rows are padded to whole bytes, MSB = leftmost pixel
+    out = [f"#define {name.upper()}_W {w}", f"#define {name.upper()}_H {h}",
+           f"static const {ctype} {name}[{len(chars)}][{h}] = {{"]
+    for c in chars:
+        rows = g.get(c, [0] * h)
+        out.append("    {" + ", ".join(f"0x{r:0{pad // 4}x}" for r in rows) + f"}}, /* {c} */")
+    out.append("};")
+    return "\n".join(out), pad
+
+
+def svg_icon(path):
+    """Rasterize a pixelarticons SVG (rectilinear paths on a 24 grid) to 24 row bitmasks."""
+    src = open(path).read()
+    grid = [[0] * 24 for _ in range(24)]
+    for d in re.findall(r'<path[^>]*\sd="([^"]+)"', src):
+        polys, cur, x, y = [], [], 0.0, 0.0
+        toks = re.findall(r"[MmHhVvLlZz]|-?\d*\.?\d+", d)
+        k, cmd = 0, None
+        while k < len(toks):
+            t = toks[k]
+            if re.match(r"[A-Za-z]", t):
+                cmd = t
+                k += 1
+                if cmd in "Zz":
+                    if cur:
+                        polys.append(cur)
+                        x, y = cur[0]  # closing returns the pen to the subpath start
+                    cur = []
+                continue
+            if cmd in "Mm":
+                nx, ny = float(toks[k]), float(toks[k + 1]); k += 2
+                if cmd == "m": nx, ny = x + nx, y + ny
+                if cur: polys.append(cur)
+                x, y = nx, ny; cur = [(x, y)]
+                cmd = "l" if cmd == "m" else "L"
+            elif cmd in "Ll":
+                nx, ny = float(toks[k]), float(toks[k + 1]); k += 2
+                if cmd == "l": nx, ny = x + nx, y + ny
+                x, y = nx, ny; cur.append((x, y))
+            elif cmd in "Hh":
+                v = float(toks[k]); k += 1
+                x = x + v if cmd == "h" else v; cur.append((x, y))
+            elif cmd in "Vv":
+                v = float(toks[k]); k += 1
+                y = y + v if cmd == "v" else v; cur.append((x, y))
+            else:
+                raise ValueError(f"unsupported path command {cmd} in {path}")
+        if cur: polys.append(cur)
+        for py in range(24):  # even-odd fill per path, union across paths
+            for px in range(24):
+                cx, cy, inside = px + 0.5, py + 0.5, False
+                for poly in polys:
+                    n = len(poly)
+                    for a in range(n):
+                        (x1, y1), (x2, y2) = poly[a], poly[(a + 1) % n]
+                        if (y1 > cy) != (y2 > cy) and cx < x1 + (cy - y1) * (x2 - x1) / (y2 - y1):
+                            inside = not inside
+                if inside: grid[py][px] = 1
+    return [sum(1 << (23 - c) for c in range(24) if grid[r][c]) for r in range(24)]
+
+
+chars = list(range(32, 127)) + [176]  # ASCII + degree sign
+f1, p1 = font_c("font_s", os.path.join(FONTS, "spleen-8x16.bdf"), chars)
+f2, p2 = font_c("font_l", os.path.join(FONTS, "spleen-16x32.bdf"), chars)
+f3, p3 = font_c("font_m", os.path.join(FONTS, "spleen-12x24.bdf"), chars)
+icons = ["printer", "album", "thermometer", "move", "lightbulb", "zap", "terminal", "settings-cog",
+         "chevron-left", "chevron-right", "home", "clock", "check", "close", "fire", "folder", "file",
+         "reload", "wifi"]
+ic = ["/* pixelarticons by Gerrit Halfmann, MIT license. 24x24, MSB = leftmost pixel. */"]
+for name in icons:
+    rows = svg_icon(os.path.join(ICONS, name + ".svg"))
+    cname = "IC_" + name.upper().replace("-", "_")
+    ic.append(f"static const uint32_t {cname}[24] = {{" + ", ".join(f"0x{r:06x}" for r in rows) + "};")
+hdr = ["/* Generated by gen_assets.py. Spleen font (c) Frederic Cambus, BSD-2-Clause. */",
+       "#include <stdint.h>",
+       f"#define FONT_S_PAD {p1}", f"#define FONT_L_PAD {p2}", f"#define FONT_M_PAD {p3}",
+       "static int font_index(unsigned char c) { return c >= 32 && c < 127 ? c - 32 : c == 176 ? 95 : 31; }",
+       f1, f2, f3] + ic
+open(OUT, "w", newline="\n").write("\n".join(hdr) + "\n")
+print("wrote", OUT)
